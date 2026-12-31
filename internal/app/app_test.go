@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -30,6 +31,16 @@ type fakeTrustRunner struct {
 
 func newFakeTrustRunner() *fakeTrustRunner {
 	return &fakeTrustRunner{trusted: map[string]bool{}}
+}
+
+func (f *fakeTrustRunner) setTrusted(certPath string, trusted bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if trusted {
+		f.trusted[certPath] = true
+	} else {
+		delete(f.trusted, certPath)
+	}
 }
 
 func (f *fakeTrustRunner) RunInteractive(name string, args ...string) error {
@@ -203,7 +214,7 @@ func TestServerModeEndToEndFlow(t *testing.T) {
 		t.Fatalf("GET / status=%d, expected injected CSRF token", idxRec.Code)
 	}
 
-	// 3. Step 1: Initialize CA & local trust.
+	// 3. Step 1: Initialize CA (returns CLI trust command until trusted in Keychain).
 	initRec := doReq(http.MethodPost, "/api/ca/init", map[string]any{"force": false}, true)
 	if initRec.Code != http.StatusOK {
 		t.Fatalf("POST /api/ca/init failed: %d %s", initRec.Code, initRec.Body.String())
@@ -212,8 +223,33 @@ func TestServerModeEndToEndFlow(t *testing.T) {
 	if err := json.Unmarshal(initRec.Body.Bytes(), &st); err != nil {
 		t.Fatal(err)
 	}
-	if !st.CA.Initialized || !st.CA.Trusted || !st.CA.Done {
-		t.Fatalf("expected CA initialized+trusted+done, got %+v", st.CA)
+	if !st.CA.Initialized || st.CA.Trusted || st.CA.Done || st.CA.CertPath == "" {
+		t.Fatalf("expected CA initialized+untrusted with CertPath, got %+v", st.CA)
+	}
+	if runtime.GOOS == "darwin" && !strings.Contains(st.CA.TrustCommand, "sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain") {
+		t.Fatalf("expected macOS trust CLI command, got %q", st.CA.TrustCommand)
+	}
+
+	// Check trust before running CLI command -> 400.
+	if rec := doReq(http.MethodPost, "/api/ca/trust", map[string]any{}, true); rec.Code != http.StatusBadRequest {
+		t.Fatalf("POST /api/ca/trust while untrusted = %d, want 400", rec.Code)
+	}
+
+	// Simulate user running the Terminal command, then verifying trust.
+	tr.setTrusted(st.CA.CertPath, true)
+	trustRec := doReq(http.MethodPost, "/api/ca/trust", map[string]any{}, true)
+	if trustRec.Code != http.StatusOK {
+		t.Fatalf("POST /api/ca/trust after CLI trust failed: %d %s", trustRec.Code, trustRec.Body.String())
+	}
+	st = StateSnapshot{}
+	if err := json.Unmarshal(trustRec.Body.Bytes(), &st); err != nil {
+		t.Fatal(err)
+	}
+	if !st.CA.Initialized || !st.CA.Trusted || !st.CA.Done || st.CA.TrustCommand != "" {
+		t.Fatalf("expected CA initialized+trusted+done without TrustCommand, got %+v", st.CA)
+	}
+	if runtime.GOOS == "darwin" && !strings.Contains(st.CA.UntrustCommand, "sudo security remove-trusted-cert -d") {
+		t.Fatalf("expected macOS untrust CLI command, got %q", st.CA.UntrustCommand)
 	}
 	oldFP := st.CA.Fingerprint
 
@@ -371,15 +407,48 @@ func TestClientModeImportTrustAndRemove(t *testing.T) {
 		t.Fatalf("expected 2 client certs, got %d", len(st.ClientCerts))
 	}
 	for _, c := range st.ClientCerts {
-		if !c.Trusted {
-			t.Fatalf("expected %s to be trusted", c.CommonName)
+		if c.Trusted {
+			t.Fatalf("expected %s to start untrusted until CLI command is run", c.CommonName)
+		}
+		if runtime.GOOS == "darwin" && !strings.Contains(c.TrustCommand, "sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain") {
+			t.Fatalf("expected macOS trust CLI command for %s, got %q", c.CommonName, c.TrustCommand)
 		}
 	}
 
-	// Remove CA 1 and verify CA 2 stays trusted.
+	// Simulate trusting both via Terminal command and verifying via TrustClientCert.
 	id1 := cert.FingerprintSHA256(ca1.Cert)
+	if err := a.TrustClientCert(id1); err == nil {
+		t.Fatalf("expected TrustClientCert to fail before CLI trust")
+	}
+	for _, c := range st.ClientCerts {
+		tr.setTrusted(c.CertPath, true)
+	}
+	if err := a.TrustClientCert(id1); err != nil {
+		t.Fatalf("TrustClientCert(id1) after CLI trust: %v", err)
+	}
+	st = a.State()
+	for _, c := range st.ClientCerts {
+		if !c.Trusted {
+			t.Fatalf("expected %s to be trusted", c.CommonName)
+		}
+		if runtime.GOOS == "darwin" && !strings.Contains(c.UntrustCommand, "sudo security remove-trusted-cert -d") {
+			t.Fatalf("expected macOS untrust CLI command for %s, got %q", c.CommonName, c.UntrustCommand)
+		}
+	}
+
+	// Removing CA 1 while still trusted in Keychain must refuse and keep file on disk.
+	if err := a.RemoveClientCert(id1); err == nil {
+		t.Fatalf("expected RemoveClientCert to refuse while still trusted in Keychain")
+	}
+	ca1Path := filepath.Join(dir, clientCADirName, id1+".crt")
+	if _, err := cert.ReadPublic(ca1Path, 1024); err != nil {
+		t.Fatalf("expected cert file to remain on disk while still trusted: %v", err)
+	}
+
+	// Simulate untrusting CA 1 in Terminal, then remove cleanly.
+	tr.setTrusted(ca1Path, false)
 	if err := a.RemoveClientCert(id1); err != nil {
-		t.Fatalf("RemoveClientCert: %v", err)
+		t.Fatalf("RemoveClientCert after untrust: %v", err)
 	}
 	st = a.State()
 	if len(st.ClientCerts) != 1 || st.ClientCerts[0].CommonName != "Mac 2 CA" {
@@ -387,7 +456,7 @@ func TestClientModeImportTrustAndRemove(t *testing.T) {
 	}
 
 	// Verify removed cert file is deleted from disk.
-	if _, err := cert.ReadPublic(filepath.Join(dir, clientCADirName, id1+".crt"), 1024); err == nil {
+	if _, err := cert.ReadPublic(ca1Path, 1024); err == nil {
 		t.Fatalf("expected removed cert file to be deleted")
 	}
 }

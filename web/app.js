@@ -5,6 +5,10 @@ const el = (id) => document.getElementById(id);
 let currentState = null;
 let formDirty = false;
 let flashTimer = null;
+let trustPollTimer = null;
+let lastClientCertsKey = "";
+let prevCATrusted = null;
+let prevClientTrusted = new Map();
 
 // ---- API helpers ----
 
@@ -76,7 +80,21 @@ async function copyText(text, btn) {
 // ---- Rendering ----
 
 function render(state) {
+  const wasCATrusted = prevCATrusted;
+  const nowCATrusted = Boolean(state?.ca?.initialized && state?.ca?.trusted);
+
+  let clientJustTrusted = false;
+  const nextClientTrusted = new Map();
+  for (const c of state?.clientCerts || []) {
+    nextClientTrusted.set(c.id, Boolean(c.trusted));
+    if (prevClientTrusted.get(c.id) === false && c.trusted) {
+      clientJustTrusted = true;
+    }
+  }
+
   currentState = state;
+  prevCATrusted = state?.ca?.initialized ? nowCATrusted : null;
+  prevClientTrusted = nextClientTrusted;
 
   el("version").textContent = state.version ? `v${state.version.replace(/^v/, "")}` : "";
   el("dev-badge").hidden = !state.dev;
@@ -91,6 +109,15 @@ function render(state) {
   renderServer(state);
   renderAutostart(state);
   renderClientCerts(state.clientCerts || []);
+  syncTrustPolling(state);
+
+  if (wasCATrusted === false && nowCATrusted) {
+    el("ca-error").textContent = "";
+    showFlash("Local CA is now trusted in macOS Keychain.");
+  } else if (clientJustTrusted) {
+    el("client-error").textContent = "";
+    showFlash("CA certificate is now trusted in macOS Keychain.");
+  }
 }
 
 function renderCA(ca) {
@@ -123,22 +150,31 @@ function renderCA(ca) {
     dl.textContent = "Download CA (.crt)";
   }
 
+  const trustBox = el("ca-trust-box");
+  const trustCmdEl = el("ca-trust-cmd");
+  const copyBtn = el("btn-ca-copy-cmd");
+
   if (ca.trusted) {
     card.dataset.done = "true";
     card.dataset.tone = "";
     stepNum.textContent = "✓";
     badge.className = "badge good";
     badge.textContent = "Done · Trusted";
-    el("ca-untrusted-notice").hidden = true;
-    el("btn-ca-trust").hidden = true;
+    trustBox.hidden = true;
+    dl.classList.add("primary");
   } else {
     card.dataset.done = "false";
     card.dataset.tone = "attention";
     stepNum.textContent = "1";
     badge.className = "badge attention";
-    badge.textContent = "Not Trusted Locally";
-    el("ca-untrusted-notice").hidden = false;
-    el("btn-ca-trust").hidden = false;
+    badge.textContent = "Action Needed · Trust in Terminal";
+    trustBox.hidden = false;
+    const cmd = ca.trustCommand || (ca.certPath ? `sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain '${ca.certPath}'` : "");
+    if (trustCmdEl.textContent !== cmd) {
+      trustCmdEl.textContent = cmd;
+    }
+    copyBtn.hidden = !cmd;
+    dl.classList.remove("primary");
   }
 }
 
@@ -250,6 +286,12 @@ function renderClientCerts(certs) {
   el("client-count-badge").textContent = `${count} ${count === 1 ? "certificate" : "certificates"}`;
   el("client-empty").hidden = count > 0;
 
+  const key = JSON.stringify(certs);
+  if (key === lastClientCertsKey) {
+    return;
+  }
+  lastClientCertsKey = key;
+
   const list = el("client-cert-list");
   list.innerHTML = "";
 
@@ -290,14 +332,48 @@ function renderClientCerts(certs) {
     dds[0].textContent = c.notAfter || "";
     dds[1].textContent = c.fingerprint || c.id;
 
+    item.append(head, dl);
+
+    if (!c.trusted && c.trustCommand) {
+      const cmdBox = document.createElement("div");
+      cmdBox.className = "cmd-box";
+
+      const lbl = document.createElement("span");
+      lbl.className = "cmd-label";
+      lbl.textContent = "Run in Terminal to Trust";
+
+      const pre = document.createElement("pre");
+      pre.className = "cmd-code";
+      pre.textContent = c.trustCommand;
+
+      const cmdActions = document.createElement("div");
+      cmdActions.className = "actions";
+
+      const cpBtn = document.createElement("button");
+      cpBtn.type = "button";
+      cpBtn.className = "primary compact-btn";
+      cpBtn.textContent = "Copy Command";
+      cpBtn.addEventListener("click", () => copyText(c.trustCommand, cpBtn));
+
+      const checkBtn = document.createElement("button");
+      checkBtn.type = "button";
+      checkBtn.className = "compact-btn";
+      checkBtn.textContent = "Check Trust Status";
+      checkBtn.addEventListener("click", () => handleTrustClientCert(c, checkBtn));
+
+      cmdActions.append(cpBtn, checkBtn);
+      cmdBox.append(lbl, pre, cmdActions);
+      item.appendChild(cmdBox);
+    }
+
     const actions = document.createElement("div");
     actions.className = "actions";
 
-    if (!c.trusted) {
+    if (!c.trusted && !c.trustCommand) {
       const trustBtn = document.createElement("button");
       trustBtn.type = "button";
       trustBtn.className = "primary compact-btn";
-      trustBtn.textContent = "Trust in Keychain";
+      trustBtn.textContent = "Check Trust Status";
       trustBtn.addEventListener("click", () => handleTrustClientCert(c, trustBtn));
       actions.appendChild(trustBtn);
     }
@@ -309,8 +385,29 @@ function renderClientCerts(certs) {
     rmBtn.addEventListener("click", () => handleRemoveClientCert(c, rmBtn));
     actions.appendChild(rmBtn);
 
-    item.append(head, dl, actions);
+    item.appendChild(actions);
     list.appendChild(item);
+  }
+}
+
+function needsTrustPoll(state) {
+  if (!state) return false;
+  if (state.ca && state.ca.initialized && !state.ca.trusted) return true;
+  if ((state.clientCerts || []).some((c) => !c.trusted)) return true;
+  if (el("remove-cert-dialog")?.open) return true;
+  return false;
+}
+
+function syncTrustPolling(state) {
+  if (needsTrustPoll(state)) {
+    if (!trustPollTimer) {
+      trustPollTimer = setInterval(() => {
+        if (!document.hidden) refreshState();
+      }, 2500);
+    }
+  } else if (trustPollTimer) {
+    clearInterval(trustPollTimer);
+    trustPollTimer = null;
   }
 }
 
@@ -331,11 +428,15 @@ el("mode-client").addEventListener("click", () => switchMode("client"));
 el("btn-ca-init").addEventListener("click", async () => {
   const btn = el("btn-ca-init");
   el("ca-error").textContent = "";
-  setBusy(btn, true, "Waiting for macOS authorization…");
+  setBusy(btn, true, "Initializing…");
   try {
     const state = await postJSON("/api/ca/init", { force: false });
     render(state);
-    showFlash("Local CA initialized and trusted in macOS Keychain.");
+    if (state.ca?.trusted) {
+      showFlash("Local CA initialized and trusted in macOS Keychain.");
+    } else {
+      showFlash("Local CA created. Run the Terminal command below to trust it locally.");
+    }
   } catch (err) {
     el("ca-error").textContent = err.message;
     refreshState();
@@ -344,16 +445,22 @@ el("btn-ca-init").addEventListener("click", async () => {
   }
 });
 
+el("btn-ca-copy-cmd").addEventListener("click", () => {
+  const cmd = el("ca-trust-cmd").textContent;
+  if (cmd) copyText(cmd, el("btn-ca-copy-cmd"));
+});
+
 el("btn-ca-trust").addEventListener("click", async () => {
   const btn = el("btn-ca-trust");
   el("ca-error").textContent = "";
-  setBusy(btn, true, "Waiting for macOS authorization…");
+  setBusy(btn, true, "Checking…");
   try {
     const state = await postJSON("/api/ca/trust");
     render(state);
-    showFlash("Local CA trusted in macOS Keychain.");
+    showFlash("Local CA is trusted in macOS Keychain.");
   } catch (err) {
     el("ca-error").textContent = err.message;
+    refreshState();
   } finally {
     setBusy(btn, false);
   }
@@ -361,7 +468,15 @@ el("btn-ca-trust").addEventListener("click", async () => {
 
 el("btn-ca-reinit").addEventListener("click", () => {
   const dlg = el("reinit-dialog");
+  const untrustCmd = currentState?.ca?.trusted ? currentState.ca.untrustCommand : "";
+  el("reinit-untrust-wrap").hidden = !untrustCmd;
+  el("reinit-untrust-cmd").textContent = untrustCmd || "";
   dlg.showModal();
+});
+
+el("btn-reinit-copy-cmd").addEventListener("click", () => {
+  const cmd = el("reinit-untrust-cmd").textContent;
+  if (cmd) copyText(cmd, el("btn-reinit-copy-cmd"));
 });
 
 el("reinit-dialog").addEventListener("close", async () => {
@@ -373,7 +488,11 @@ el("reinit-dialog").addEventListener("close", async () => {
   try {
     const state = await postJSON("/api/ca/init", { force: true });
     render(state);
-    showFlash("CA re-initialized and trusted. Download the new .crt for client Macs.");
+    if (state.ca?.trusted) {
+      showFlash("CA re-initialized and trusted. Download the new .crt for client Macs.");
+    } else {
+      showFlash("CA re-initialized. Run the new Terminal command to trust it locally.");
+    }
   } catch (err) {
     el("ca-error").textContent = err.message;
     refreshState();
@@ -470,9 +589,10 @@ async function importClientFiles(fileList) {
   zone.classList.add("busy");
 
   let imported = 0;
+  let needsTrust = 0;
   try {
     for (const file of files) {
-      title.textContent = `Trusting ${file.name} (check macOS prompt)…`;
+      title.textContent = `Importing ${file.name}…`;
       const buf = await file.arrayBuffer();
       const dataBase64 = arrayBufferToBase64(buf);
       const state = await postJSON("/api/client/certs", {
@@ -481,9 +601,20 @@ async function importClientFiles(fileList) {
       });
       render(state);
       imported++;
+      if ((state.clientCerts || []).some((c) => !c.trusted)) {
+        needsTrust++;
+      }
     }
     if (imported > 0) {
-      showFlash(imported === 1 ? "CA certificate imported and trusted." : `${imported} CA certificates imported and trusted.`);
+      if (needsTrust > 0) {
+        showFlash(imported === 1
+          ? "CA certificate imported. Run the Terminal command below to trust it."
+          : `${imported} CA certificates imported. Run the Terminal commands below to trust them.`);
+      } else {
+        showFlash(imported === 1
+          ? "CA certificate imported (already trusted)."
+          : `${imported} CA certificates imported and trusted.`);
+      }
     }
   } catch (err) {
     el("client-error").textContent = err.message;
@@ -511,13 +642,14 @@ el("client-file-input").addEventListener("change", (e) => {
 
 async function handleTrustClientCert(cert, btn) {
   el("client-error").textContent = "";
-  setBusy(btn, true, "Trusting…");
+  setBusy(btn, true, "Checking…");
   try {
     const state = await postJSON("/api/client/certs/trust", { id: cert.id });
     render(state);
-    showFlash(`Trusted ${cert.commonName || cert.filename}.`);
+    showFlash(`Verified trust for ${cert.commonName || cert.filename}.`);
   } catch (err) {
     el("client-error").textContent = err.message;
+    refreshState();
   } finally {
     setBusy(btn, false);
   }
@@ -527,25 +659,57 @@ let pendingRemove = null;
 
 function handleRemoveClientCert(cert, btn) {
   pendingRemove = { cert, btn };
-  el("remove-cert-text").textContent = `Remove "${cert.commonName || cert.filename}" (${cert.filename}) and untrust it from macOS Keychain?`;
-  el("remove-cert-dialog").showModal();
+  const name = cert.commonName || cert.filename;
+  const dlg = el("remove-cert-dialog");
+  el("remove-cert-error").textContent = "";
+  if (cert.trusted && cert.untrustCommand) {
+    el("remove-cert-heading").textContent = "Remove Trusted CA Certificate?";
+    el("remove-cert-text").textContent = `"${name}" (${cert.filename}) is currently trusted in macOS System Keychain.`;
+    el("remove-cert-cmd-wrap").hidden = false;
+    el("remove-cert-cmd").textContent = cert.untrustCommand;
+    el("btn-remove-confirm").textContent = "Check & Remove";
+  } else {
+    el("remove-cert-heading").textContent = "Remove CA Certificate?";
+    el("remove-cert-text").textContent = `Remove "${name}" (${cert.filename}) from OkCert?`;
+    el("remove-cert-cmd-wrap").hidden = true;
+    el("remove-cert-cmd").textContent = "";
+    el("btn-remove-confirm").textContent = "Remove";
+  }
+  dlg.showModal();
+  syncTrustPolling(currentState);
 }
 
-el("remove-cert-dialog").addEventListener("close", async () => {
-  const dlg = el("remove-cert-dialog");
-  const req = pendingRemove;
-  pendingRemove = null;
-  if (dlg.returnValue !== "confirm" || !req) return;
+el("btn-remove-copy-cmd").addEventListener("click", () => {
+  const cmd = el("remove-cert-cmd").textContent;
+  if (cmd) copyText(cmd, el("btn-remove-copy-cmd"));
+});
 
+el("btn-remove-cancel").addEventListener("click", () => {
+  el("remove-cert-dialog").close("cancel");
+});
+
+el("remove-cert-dialog").addEventListener("close", () => {
+  pendingRemove = null;
+  syncTrustPolling(currentState);
+});
+
+el("btn-remove-confirm").addEventListener("click", async () => {
+  const req = pendingRemove;
+  if (!req) return;
+  const confirmBtn = el("btn-remove-confirm");
+  el("remove-cert-error").textContent = "";
   el("client-error").textContent = "";
-  setBusy(req.btn, true, "Removing…");
+  setBusy(confirmBtn, true, "Checking…");
   try {
     const state = await postJSON("/api/client/certs/remove", { id: req.cert.id });
+    el("remove-cert-dialog").close("confirm");
     render(state);
     showFlash(`Removed ${req.cert.commonName || req.cert.filename}.`);
   } catch (err) {
-    el("client-error").textContent = err.message;
-    setBusy(req.btn, false);
+    el("remove-cert-error").textContent = err.message;
+    refreshState();
+  } finally {
+    setBusy(confirmBtn, false);
   }
 });
 
@@ -604,6 +768,13 @@ function connectEvents() {
     el("offline-banner").hidden = false;
   });
 }
+
+window.addEventListener("focus", () => {
+  if (needsTrustPoll(currentState)) refreshState();
+});
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden && needsTrustPoll(currentState)) refreshState();
+});
 
 refreshState();
 connectEvents();

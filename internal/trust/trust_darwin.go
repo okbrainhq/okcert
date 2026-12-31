@@ -231,6 +231,82 @@ func maybeSudo(name string, args ...string) (string, []string) {
 	return "sudo", append([]string{name}, args...)
 }
 
+func installCommandOS(r Runner, caCertPath string, scope Scope) string {
+	absPath, err := filepath.Abs(caCertPath)
+	if err != nil {
+		absPath = caCertPath
+	}
+	switch scope {
+	case ScopeSystem:
+		name, args := maybeSudo("security", "add-trusted-cert", "-d", "-r", "trustRoot", "-k", systemKeychain, absPath)
+		return formatShellCmd(name, args)
+	case ScopeUser:
+		kc := loginKeychain(r)
+		return formatShellCmd("security", []string{"add-trusted-cert", "-r", "trustRoot", "-k", kc, absPath})
+	default:
+		return ""
+	}
+}
+
+func removeCommandOS(r Runner, caCertPath string, caCert *x509.Certificate, scope Scope) string {
+	absPath, err := filepath.Abs(caCertPath)
+	if err != nil {
+		absPath = caCertPath
+	}
+	hashUpper := ""
+	if caCert != nil {
+		hashUpper = strings.ToUpper(cert.FingerprintSHA256(caCert))
+	}
+	switch scope {
+	case ScopeSystem:
+		name1, args1 := maybeSudo("security", "remove-trusted-cert", "-d", absPath)
+		cmd1 := formatShellCmd(name1, args1)
+		if hashUpper == "" {
+			return cmd1
+		}
+		name2, args2 := maybeSudo("security", "delete-certificate", "-Z", hashUpper, systemKeychain)
+		return cmd1 + "; " + formatShellCmd(name2, args2)
+	case ScopeUser:
+		kc := loginKeychain(r)
+		cmd1 := formatShellCmd("security", []string{"remove-trusted-cert", absPath})
+		if hashUpper == "" {
+			return cmd1
+		}
+		cmd2 := formatShellCmd("security", []string{"delete-certificate", "-Z", hashUpper, "-t", kc})
+		return cmd1 + "; " + cmd2
+	default:
+		return ""
+	}
+}
+
+func formatShellCmd(name string, args []string) string {
+	parts := make([]string, 0, 1+len(args))
+	parts = append(parts, shellQuote(name))
+	for _, a := range args {
+		parts = append(parts, shellQuote(a))
+	}
+	return strings.Join(parts, " ")
+}
+
+func shellQuote(s string) string {
+	if s == "" {
+		return "''"
+	}
+	safe := true
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+			c == '/' || c == '.' || c == '_' || c == '-' || c == ':' || c == '+' || c == '@') {
+			safe = false
+			break
+		}
+	}
+	if safe {
+		return s
+	}
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
 func loginKeychain(r Runner) string {
 	if out, err := r.RunCapture("security", "default-keychain", "-d", "user"); err == nil {
 		p := strings.TrimSpace(string(out))

@@ -92,6 +92,20 @@ func RemoveGUI(r Runner, caCertPath string, caCert *x509.Certificate, scope Scop
 	return removeGUIOs(r, caCertPath, caCert, scope)
 }
 
+// InstallCommand returns a copy-pasteable shell command that trusts caCertPath
+// in the OS trust store when run in an interactive terminal. Returns "" on
+// platforms where manual CLI installation is not supported.
+func InstallCommand(r Runner, caCertPath string, scope Scope) string {
+	return installCommandOS(r, caCertPath, scope)
+}
+
+// RemoveCommand returns a copy-pasteable shell command that removes caCertPath
+// (and its certificate entry when caCert is non-nil) from the OS trust store.
+// Returns "" on platforms where manual CLI removal is not supported.
+func RemoveCommand(r Runner, caCertPath string, caCert *x509.Certificate, scope Scope) string {
+	return removeCommandOS(r, caCertPath, caCert, scope)
+}
+
 // VerifyCert evaluates leafCertPath using the OS TLS policy engine (on macOS:
 // `security verify-cert -p ssl`). When caCertPath is non-empty, verification is
 // performed solely against that CA without consulting system keychains.

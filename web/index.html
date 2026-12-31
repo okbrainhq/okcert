@@ -47,24 +47,29 @@
         <div class="inset fields">
           <!-- State A: Not initialized -->
           <div id="ca-uninit" class="fields">
-            <p class="hint">Click below to generate a browser-accepted ECDSA Root CA and trust it locally. macOS will ask for Touch ID or your password.</p>
+            <p class="hint">Click below to generate a browser-accepted ECDSA Root CA. You will then get a one-line Terminal command to trust it in macOS System Keychain.</p>
             <div class="actions">
-              <button type="button" class="primary" id="btn-ca-init">Initialize CA &amp; Trust Locally</button>
+              <button type="button" class="primary" id="btn-ca-init">Initialize Local CA</button>
             </div>
           </div>
 
           <!-- State B: Initialized (trusted or needs trust) -->
           <div id="ca-ready" class="fields" hidden>
-            <p class="notice attention" id="ca-untrusted-notice" hidden>
-              CA certificate exists on disk, but is not currently trusted in macOS Keychain.
-            </p>
+            <div class="cmd-box" id="ca-trust-box" hidden>
+              <span class="cmd-label">Run in Terminal to Trust Locally</span>
+              <p class="hint">macOS requires Terminal authorization to add a Root CA to the System Keychain. Paste this command in Terminal, enter your password, and OkCert will detect it automatically.</p>
+              <pre class="cmd-code" id="ca-trust-cmd"></pre>
+              <div class="actions">
+                <button type="button" class="primary compact-btn" id="btn-ca-copy-cmd">Copy Command</button>
+                <button type="button" class="compact-btn" id="btn-ca-trust">Check Trust Status</button>
+              </div>
+            </div>
             <dl class="facts">
               <dt>Common Name</dt><dd id="ca-cn"></dd>
               <dt>Valid Until</dt><dd id="ca-expiry"></dd>
               <dt>SHA-256</dt><dd id="ca-fp" class="mono-break"></dd>
             </dl>
             <div class="actions">
-              <button type="button" class="primary" id="btn-ca-trust" hidden>Trust Locally</button>
               <a class="button primary" id="btn-ca-download" href="/api/ca/download" download>Download CA (.crt)</a>
               <button type="button" id="btn-ca-reinit">Re-initialize CA</button>
             </div>
@@ -145,7 +150,7 @@
           <div class="drop-zone" id="client-drop">
             <input type="file" id="client-file-input" accept=".crt,.pem,.cer" multiple>
             <span class="drop-title" id="drop-title">Drop .crt file here, or click to browse</span>
-            <span class="drop-sub">macOS will ask for Touch ID or your password to install into System Keychain.</span>
+            <span class="drop-sub">Imports the certificate and gives you a one-line Terminal command to trust it in macOS System Keychain.</span>
           </div>
           <p class="error-text" id="client-error" role="alert"></p>
         </div>
@@ -179,7 +184,15 @@
     <form method="dialog">
       <div class="dialog-body">
         <h2>Re-initialize Local CA?</h2>
-        <p>This replaces your current local CA with a brand-new CA and trusts it locally. Any other Macs that previously trusted the old <code>.crt</code> will need to download and import the new one.</p>
+        <p>This replaces your current local CA with a brand-new CA. You will need to run the new Terminal trust command on this Mac, and any other Macs that trusted the old <code>.crt</code> will need to download and import the new one.</p>
+        <div class="cmd-box" id="reinit-untrust-wrap" hidden>
+          <span class="cmd-label">Optional: Untrust Old CA First</span>
+          <p class="hint">To remove the previous CA from macOS System Keychain before replacing it, run in Terminal:</p>
+          <pre class="cmd-code" id="reinit-untrust-cmd"></pre>
+          <div class="actions">
+            <button type="button" class="compact-btn" id="btn-reinit-copy-cmd">Copy Command</button>
+          </div>
+        </div>
       </div>
       <div class="dialog-footer">
         <button value="cancel" class="quiet">Cancel</button>
@@ -189,14 +202,23 @@
   </dialog>
 
   <dialog id="remove-cert-dialog">
-    <form method="dialog">
+    <form method="dialog" id="remove-cert-form">
       <div class="dialog-body">
-        <h2>Remove Trusted CA Certificate?</h2>
+        <h2 id="remove-cert-heading">Remove CA Certificate?</h2>
         <p id="remove-cert-text"></p>
+        <div class="cmd-box" id="remove-cert-cmd-wrap" hidden>
+          <span class="cmd-label">Run in Terminal to Untrust</span>
+          <p class="hint">macOS requires Terminal authorization to remove a trusted CA from the System Keychain. Run this command first, then click <strong>Check &amp; Remove</strong>.</p>
+          <pre class="cmd-code" id="remove-cert-cmd"></pre>
+          <div class="actions">
+            <button type="button" class="compact-btn" id="btn-remove-copy-cmd">Copy Command</button>
+          </div>
+        </div>
+        <p class="error-text" id="remove-cert-error" role="alert"></p>
       </div>
       <div class="dialog-footer">
-        <button value="cancel" class="quiet">Cancel</button>
-        <button value="confirm" class="destructive">Remove &amp; Untrust</button>
+        <button type="button" id="btn-remove-cancel" class="quiet">Cancel</button>
+        <button type="button" id="btn-remove-confirm" class="destructive">Remove</button>
       </div>
     </form>
   </dialog>

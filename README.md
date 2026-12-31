@@ -23,9 +23,9 @@ loopback-only Web UI on `http://127.0.0.1:4791/` so you can do everything from
 your browser:
 
 - **Server mode:**
-  1. **Initialize Local CA** — creates the Root CA and trusts it locally via
-     macOS Touch ID / password prompt (marked Done once complete; supports
-     Re-initialize).
+  1. **Initialize Local CA** — creates the Root CA and shows a copyable
+     Terminal command to trust it in macOS System Keychain (auto-detected and
+     marked Done once run; supports Re-initialize).
   2. **Download CA (`.crt`)** — one-click download to copy to your other Mac.
   3. **HTTPS Server** — enter a target like `prodbox.local:3000`, pick port
      `443` (default, giving a clean `https://<this-mac>.local` URL) or a custom
@@ -33,8 +33,9 @@ your browser:
   4. **Auto-start** — toggle macOS login LaunchAgent + automatic HTTPS server
      startup on launch.
 - **Client mode:**
-  - Drag and drop `.crt` files exported from any Server Mac to trust them in
-    macOS System Keychain, view trusted status, and remove or add more anytime.
+  - Drag and drop `.crt` files exported from any Server Mac to import them,
+    copy the one-line Terminal command to trust them in macOS System Keychain,
+    view live trust status, and untrust/remove anytime.
 
 ### Build & Run the Menu Bar App
 
