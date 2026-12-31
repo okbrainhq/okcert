@@ -24,6 +24,14 @@ func removeGUIOs(r Runner, caCertPath string, caCert *x509.Certificate, scope Sc
 	return removeOS(r, caCertPath, caCert, scope, nil)
 }
 
+func installCommandOS(_ Runner, _ string, _ Scope) string {
+	return ""
+}
+
+func removeCommandOS(_ Runner, _ string, _ *x509.Certificate, _ Scope) string {
+	return ""
+}
+
 func isTrustedOS(_ Runner, _ string) (bool, error) {
 	return false, nil
 }

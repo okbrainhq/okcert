@@ -124,6 +124,25 @@ func TestDarwinInstallAndRemoveCommands(t *testing.T) {
 	if args[len(args)-2] != caCertPath || args[len(args)-1] != wantHash {
 		t.Fatalf("RemoveGUI(system) argv = %#v, want path=%q hash=%q", args, caCertPath, wantHash)
 	}
+
+	// Test copyable CLI command formatting (including paths with spaces/quotes).
+	gotInstallCmd := InstallCommand(fr, caCertPath, ScopeSystem)
+	wantInstallCmd := "sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain " + shellQuote(caCertPath)
+	if gotInstallCmd != wantInstallCmd {
+		t.Fatalf("InstallCommand(system) = %q, want %q", gotInstallCmd, wantInstallCmd)
+	}
+	gotRemoveCmd := RemoveCommand(fr, caCertPath, ca.Cert, ScopeSystem)
+	wantRemoveCmd := "sudo security remove-trusted-cert -d " + shellQuote(caCertPath) + "; sudo security delete-certificate -Z " + wantHash + " /Library/Keychains/System.keychain"
+	if gotRemoveCmd != wantRemoveCmd {
+		t.Fatalf("RemoveCommand(system) = %q, want %q", gotRemoveCmd, wantRemoveCmd)
+	}
+
+	spacePath := "/Users/Jane O'Neil/My Certs/ca.crt"
+	gotSpaceCmd := InstallCommand(fr, spacePath, ScopeSystem)
+	wantSpaceCmd := `sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain '/Users/Jane O'\''Neil/My Certs/ca.crt'`
+	if gotSpaceCmd != wantSpaceCmd {
+		t.Fatalf("InstallCommand(space/quote) = %q, want %q", gotSpaceCmd, wantSpaceCmd)
+	}
 }
 
 // TestMacOSSecurityFrameworkAcceptsGeneratedCert runs Apple's real

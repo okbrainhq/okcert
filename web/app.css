@@ -215,6 +215,33 @@ main {
 
 .compact-btn { min-height: 30px; padding: 3px 10px; font-size: 12px; }
 
+.cmd-box {
+  display: grid;
+  gap: 10px;
+  padding: 14px 16px;
+  border: 1px solid color-mix(in srgb, var(--ok-amber) 55%, var(--ok-border));
+  background: var(--ok-amber-wash);
+}
+.cmd-label {
+  font-size: 11.5px;
+  letter-spacing: .08em;
+  text-transform: uppercase;
+  color: var(--ok-amber);
+  font-weight: 700;
+}
+.cmd-code {
+  user-select: all;
+  padding: 10px 12px;
+  background: var(--ok-field);
+  border: 1px solid var(--ok-border);
+  color: var(--ok-bright);
+  font-size: 12px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-all;
+  margin: 0;
+}
+
 #log { height: 190px; border: 0; }
 #log:empty::before { content: "No activity yet."; color: var(--ok-muted); }
 #log time { color: var(--ok-muted); margin-right: 8px; }

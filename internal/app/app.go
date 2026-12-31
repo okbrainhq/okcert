@@ -45,29 +45,35 @@ type Options struct {
 
 // CAStatus summarizes the local CA for Server mode.
 type CAStatus struct {
-	Initialized  bool   `json:"initialized"`
-	Trusted      bool   `json:"trusted"`
-	Done         bool   `json:"done"`
-	CommonName   string `json:"commonName,omitempty"`
-	Organization string `json:"organization,omitempty"`
-	Fingerprint  string `json:"fingerprint,omitempty"`
-	NotBefore    string `json:"notBefore,omitempty"`
-	NotAfter     string `json:"notAfter,omitempty"`
-	DownloadName string `json:"downloadName,omitempty"`
+	Initialized    bool   `json:"initialized"`
+	Trusted        bool   `json:"trusted"`
+	Done           bool   `json:"done"`
+	CommonName     string `json:"commonName,omitempty"`
+	Organization   string `json:"organization,omitempty"`
+	Fingerprint    string `json:"fingerprint,omitempty"`
+	NotBefore      string `json:"notBefore,omitempty"`
+	NotAfter       string `json:"notAfter,omitempty"`
+	DownloadName   string `json:"downloadName,omitempty"`
+	CertPath       string `json:"certPath,omitempty"`
+	TrustCommand   string `json:"trustCommand,omitempty"`
+	UntrustCommand string `json:"untrustCommand,omitempty"`
 }
 
 // ClientCertStatus extends ClientCertRecord with live OS trust state.
 type ClientCertStatus struct {
-	ID           string `json:"id"`
-	Filename     string `json:"filename"`
-	CommonName   string `json:"commonName"`
-	Organization string `json:"organization,omitempty"`
-	Fingerprint  string `json:"fingerprint"`
-	NotBefore    string `json:"notBefore"`
-	NotAfter     string `json:"notAfter"`
-	AddedAt      string `json:"addedAt"`
-	Trusted      bool   `json:"trusted"`
-	Expired      bool   `json:"expired"`
+	ID             string `json:"id"`
+	Filename       string `json:"filename"`
+	CommonName     string `json:"commonName"`
+	Organization   string `json:"organization,omitempty"`
+	Fingerprint    string `json:"fingerprint"`
+	NotBefore      string `json:"notBefore"`
+	NotAfter       string `json:"notAfter"`
+	AddedAt        string `json:"addedAt"`
+	Trusted        bool   `json:"trusted"`
+	Expired        bool   `json:"expired"`
+	CertPath       string `json:"certPath,omitempty"`
+	TrustCommand   string `json:"trustCommand,omitempty"`
+	UntrustCommand string `json:"untrustCommand,omitempty"`
 }
 
 // StateSnapshot is returned by GET /api/state and pushed over SSE.
@@ -101,8 +107,10 @@ type App struct {
 	autostart   AutostartManager
 	now         func() time.Time
 
-	mu       sync.Mutex
-	settings Settings
+	mu            sync.Mutex
+	settings      Settings
+	trustSig      string
+	lastCATrusted bool
 
 	proxy *proxyManager
 	hub   *hub
@@ -273,30 +281,65 @@ func (a *App) State() StateSnapshot {
 
 	clientStatuses := make([]ClientCertStatus, 0, len(clientRecs))
 	now := a.now()
+	var sigBuilder strings.Builder
+	fmt.Fprintf(&sigBuilder, "ca:%t:%t;", caStatus.Initialized, caStatus.Trusted)
 	for _, rec := range clientRecs {
 		certPath := filepath.Join(a.opts.Dir, clientCADirName, rec.File)
+		absPath, err := filepath.Abs(certPath)
+		if err != nil {
+			absPath = certPath
+		}
 		trusted := false
 		fp := rec.ID
 		expired := false
+		var trustCmd, untrustCmd string
 		if parsed, _, err := cert.LoadCACert(certPath); err == nil {
 			fp = cert.FingerprintSHA256Colon(parsed)
 			expired = now.After(parsed.NotAfter)
 			if ok, err := trust.IsTrusted(a.trustRunner, certPath); err == nil {
 				trusted = ok
 			}
+			if trusted {
+				untrustCmd = trust.RemoveCommand(a.trustRunner, absPath, parsed, a.trustScope)
+			} else {
+				trustCmd = trust.InstallCommand(a.trustRunner, absPath, a.trustScope)
+			}
 		}
+		fmt.Fprintf(&sigBuilder, "%s:%t;", rec.ID, trusted)
 		clientStatuses = append(clientStatuses, ClientCertStatus{
-			ID:           rec.ID,
-			Filename:     rec.Filename,
-			CommonName:   rec.CommonName,
-			Organization: rec.Organization,
-			Fingerprint:  fp,
-			NotBefore:    rec.NotBefore,
-			NotAfter:     rec.NotAfter,
-			AddedAt:      rec.AddedAt,
-			Trusted:      trusted,
-			Expired:      expired,
+			ID:             rec.ID,
+			Filename:       rec.Filename,
+			CommonName:     rec.CommonName,
+			Organization:   rec.Organization,
+			Fingerprint:    fp,
+			NotBefore:      rec.NotBefore,
+			NotAfter:       rec.NotAfter,
+			AddedAt:        rec.AddedAt,
+			Trusted:        trusted,
+			Expired:        expired,
+			CertPath:       absPath,
+			TrustCommand:   trustCmd,
+			UntrustCommand: untrustCmd,
 		})
+	}
+
+	sig := sigBuilder.String()
+	notifyChange := false
+	caJustTrusted := false
+	a.mu.Lock()
+	if a.trustSig != "" && a.trustSig != sig {
+		notifyChange = true
+		if !a.lastCATrusted && caStatus.Trusted {
+			caJustTrusted = true
+		}
+	}
+	a.trustSig = sig
+	a.lastCATrusted = caStatus.Trusted
+	a.mu.Unlock()
+	if caJustTrusted {
+		a.logf("INFO", "Local CA is now trusted in macOS Keychain")
+	} else if notifyChange {
+		a.hub.notify()
 	}
 
 	return StateSnapshot{
@@ -319,12 +362,16 @@ func (a *App) inspectLocalCA(localHost string) CAStatus {
 		return CAStatus{}
 	}
 	caCertPath := filepath.Join(a.opts.Dir, cert.CACertFileName)
+	absPath, err := filepath.Abs(caCertPath)
+	if err != nil {
+		absPath = caCertPath
+	}
 	trusted, _ := trust.IsTrusted(a.trustRunner, caCertPath)
 	org := ""
 	if len(ca.Cert.Subject.Organization) > 0 {
 		org = strings.Join(ca.Cert.Subject.Organization, ", ")
 	}
-	return CAStatus{
+	st := CAStatus{
 		Initialized:  true,
 		Trusted:      trusted,
 		Done:         trusted,
@@ -334,7 +381,14 @@ func (a *App) inspectLocalCA(localHost string) CAStatus {
 		NotBefore:    ca.Cert.NotBefore.UTC().Format(time.DateOnly),
 		NotAfter:     ca.Cert.NotAfter.UTC().Format(time.DateOnly),
 		DownloadName: caDownloadFilename(localHost),
+		CertPath:     absPath,
 	}
+	if trusted {
+		st.UntrustCommand = trust.RemoveCommand(a.trustRunner, absPath, ca.Cert, a.trustScope)
+	} else {
+		st.TrustCommand = trust.InstallCommand(a.trustRunner, absPath, a.trustScope)
+	}
+	return st
 }
 
 func caDownloadFilename(localHost string) string {
@@ -363,8 +417,9 @@ func (a *App) SetMode(mode string) error {
 	return nil
 }
 
-// InitCA creates (or re-creates if force=true) the local Root CA and installs
-// it in the local macOS Keychain so this Mac trusts its own certificates.
+// InitCA creates (or re-creates if force=true) the local Root CA on disk.
+// On macOS 11+, System Keychain trust requires interactive terminal authorization,
+// so the Web UI displays a copyable CLI command when the CA is not yet trusted.
 func (a *App) InitCA(force bool, commonName string) error {
 	caCertPath := filepath.Join(a.opts.Dir, cert.CACertFileName)
 	oldCA, oldErr := cert.LoadCA(a.opts.Dir)
@@ -376,19 +431,14 @@ func (a *App) InitCA(force bool, commonName string) error {
 			a.logf("INFO", "Local CA is already initialized and trusted")
 			return nil
 		}
-		if err := trust.InstallGUI(a.trustRunner, caCertPath, a.trustScope); err != nil {
-			return &userError{message: err.Error(), status: http.StatusBadRequest}
-		}
-		a.logf("INFO", "Trusted existing local CA (%s)", oldCA.Cert.Subject.CommonName)
+		a.logf("INFO", "Local CA already exists; run the Terminal command to trust it in macOS Keychain")
+		a.hub.notify()
 		return nil
 	}
 
 	if force && exists {
 		if trusted, _ := trust.IsTrusted(a.trustRunner, caCertPath); trusted {
-			a.logf("INFO", "Removing previous local CA from Keychain before re-initializing...")
-			if err := trust.RemoveGUI(a.trustRunner, caCertPath, oldCA.Cert, a.trustScope); err != nil {
-				return &userError{message: fmt.Sprintf("Could not remove previous CA: %v", err), status: http.StatusBadRequest}
-			}
+			a.logf("INFO", "Replacing previous local CA (%s)", oldCA.Cert.Subject.CommonName)
 		}
 	}
 
@@ -408,15 +458,11 @@ func (a *App) InitCA(force bool, commonName string) error {
 	_ = os.Remove(filepath.Join(a.opts.Dir, serverSubdir, serverKeyFile))
 
 	a.logf("INFO", "Created local CA: %s", ca.Cert.Subject.CommonName)
-
-	if err := trust.InstallGUI(a.trustRunner, caCertPath, a.trustScope); err != nil {
-		a.hub.notify()
-		return &userError{
-			message: fmt.Sprintf("CA created, but local trust did not complete: %v. Click 'Trust Locally' to retry.", err),
-			status:  http.StatusBadRequest,
-		}
+	if trusted, _ := trust.IsTrusted(a.trustRunner, caCertPath); trusted {
+		a.logf("INFO", "Local CA is trusted in macOS Keychain")
+	} else {
+		a.logf("INFO", "Run the Terminal command shown in the Web UI to trust the local CA in macOS Keychain")
 	}
-	a.logf("INFO", "Trusted local CA in macOS Keychain")
 
 	// If HTTPS server is running, restart it seamlessly with a fresh cert signed by the new CA.
 	if a.proxy.isRunning() {
@@ -442,18 +488,22 @@ func defaultLocalCACN() string {
 	return fmt.Sprintf("%s (%s)", cert.DefaultCACommonName, host)
 }
 
-// TrustLocalCA installs the existing local ca.crt into macOS Keychain.
+// TrustLocalCA checks whether the existing local ca.crt is trusted in macOS Keychain.
 func (a *App) TrustLocalCA() error {
 	ca, err := cert.LoadCA(a.opts.Dir)
 	if err != nil {
-		return &userError{message: "Initialize the CA first before trusting it.", status: http.StatusBadRequest}
+		return &userError{message: "Initialize the CA first before checking trust.", status: http.StatusBadRequest}
 	}
 	caCertPath := filepath.Join(a.opts.Dir, cert.CACertFileName)
-	if err := trust.InstallGUI(a.trustRunner, caCertPath, a.trustScope); err != nil {
-		return &userError{message: err.Error(), status: http.StatusBadRequest}
-	}
-	a.logf("INFO", "Trusted local CA (%s) in macOS Keychain", ca.Cert.Subject.CommonName)
+	trusted, _ := trust.IsTrusted(a.trustRunner, caCertPath)
 	a.hub.notify()
+	if !trusted {
+		return &userError{
+			message: "Local CA is not trusted in macOS Keychain yet. Run the Terminal command above, then click Check Trust Status.",
+			status:  http.StatusBadRequest,
+		}
+	}
+	a.logf("INFO", "Verified local CA (%s) is trusted in macOS Keychain", ca.Cert.Subject.CommonName)
 	return nil
 }
 
@@ -596,8 +646,9 @@ func (a *App) autostartProgramArgs() ([]string, error) {
 	return args, nil
 }
 
-// AddClientCert imports a CA certificate (.crt/.pem/.cer), validates it, saves a
-// managed copy, and trusts it in macOS Keychain.
+// AddClientCert imports a CA certificate (.crt/.pem/.cer), validates it, and
+// saves a managed copy. The Web UI provides a Terminal command to trust it in
+// macOS System Keychain when it is not yet trusted.
 func (a *App) AddClientCert(filename, pemText, dataBase64 string) error {
 	var raw []byte
 	switch {
@@ -634,21 +685,8 @@ func (a *App) AddClientCert(filename, pemText, dataBase64 string) error {
 	fileName := id + ".crt"
 	destPath := filepath.Join(clientDir, fileName)
 
-	a.mu.Lock()
-	alreadyExists := slices.ContainsFunc(a.settings.ClientCerts, func(r ClientCertRecord) bool {
-		return r.ID == id
-	})
-	a.mu.Unlock()
-
 	if err := cert.WritePublic(destPath, canonicalPEM); err != nil {
 		return err
-	}
-
-	if err := trust.InstallGUI(a.trustRunner, destPath, a.trustScope); err != nil {
-		if !alreadyExists {
-			_ = os.Remove(destPath)
-		}
-		return &userError{message: fmt.Sprintf("Could not trust certificate: %v", err)}
 	}
 
 	org := ""
@@ -679,38 +717,48 @@ func (a *App) AddClientCert(filename, pemText, dataBase64 string) error {
 	if err := saveSettings(a.opts.Dir, s); err != nil {
 		return err
 	}
-	a.logf("INFO", "Imported & trusted CA certificate: %s (%s)", rec.CommonName, rec.Filename)
+	if trusted, _ := trust.IsTrusted(a.trustRunner, destPath); trusted {
+		a.logf("INFO", "Imported CA certificate (already trusted): %s (%s)", rec.CommonName, rec.Filename)
+	} else {
+		a.logf("INFO", "Imported CA certificate: %s (%s) — run its Terminal command to trust in macOS Keychain", rec.CommonName, rec.Filename)
+	}
 	a.hub.notify()
 	return nil
 }
 
-// TrustClientCert re-trusts an already imported client CA certificate.
+// TrustClientCert verifies whether an imported client CA certificate is trusted
+// in macOS Keychain.
 func (a *App) TrustClientCert(id string) error {
 	rec, ok := a.findClientCert(id)
 	if !ok {
 		return &userError{message: "Certificate not found.", status: http.StatusNotFound}
 	}
 	certPath := filepath.Join(a.opts.Dir, clientCADirName, rec.File)
-	if err := trust.InstallGUI(a.trustRunner, certPath, a.trustScope); err != nil {
-		return &userError{message: fmt.Sprintf("Could not trust certificate: %v", err)}
-	}
-	a.logf("INFO", "Trusted CA certificate: %s", rec.CommonName)
+	trusted, _ := trust.IsTrusted(a.trustRunner, certPath)
 	a.hub.notify()
+	if !trusted {
+		return &userError{
+			message: "Certificate is not trusted in macOS Keychain yet. Run its Terminal command, then click Check Trust Status.",
+			status:  http.StatusBadRequest,
+		}
+	}
+	a.logf("INFO", "Verified CA certificate is trusted: %s", rec.CommonName)
 	return nil
 }
 
-// RemoveClientCert untrusts a client CA certificate from macOS Keychain and
-// removes its managed copy and entry.
+// RemoveClientCert removes a client CA certificate's managed copy and entry
+// once it is no longer trusted in macOS Keychain.
 func (a *App) RemoveClientCert(id string) error {
 	rec, ok := a.findClientCert(id)
 	if !ok {
 		return &userError{message: "Certificate not found.", status: http.StatusNotFound}
 	}
 	certPath := filepath.Join(a.opts.Dir, clientCADirName, rec.File)
-	if parsed, _, err := cert.LoadCACert(certPath); err == nil {
+	if _, _, err := cert.LoadCACert(certPath); err == nil {
 		if trusted, _ := trust.IsTrusted(a.trustRunner, certPath); trusted {
-			if err := trust.RemoveGUI(a.trustRunner, certPath, parsed, a.trustScope); err != nil {
-				return &userError{message: fmt.Sprintf("Could not remove trust from Keychain: %v", err)}
+			return &userError{
+				message: "This certificate is still trusted in macOS System Keychain. Run the Terminal command to untrust it first, then click Check & Remove.",
+				status:  http.StatusBadRequest,
 			}
 		}
 	}
