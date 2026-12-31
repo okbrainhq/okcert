@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/ecdsa"
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
@@ -17,6 +18,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/okbrainhq/okcert/internal/cert"
 )
 
 func init() { commands["serve"] = runServe }
@@ -74,10 +77,7 @@ flags:
 	if err != nil {
 		return err
 	}
-	tlsCfg := &tls.Config{
-		MinVersion:   tls.VersionTLS12,
-		Certificates: []tls.Certificate{tlsCert},
-	}
+	tlsCfg := cert.ServerTLSConfig(tlsCert)
 	srv := &http.Server{
 		Handler:           handler,
 		TLSConfig:         tlsCfg,
@@ -85,7 +85,10 @@ flags:
 	}
 
 	_, port, _ := net.SplitHostPort(ln.Addr().String())
-	fmt.Printf("HTTPS server listening on %s (%s)\n", ln.Addr().String(), modeDesc)
+	fmt.Printf("HTTPS server listening on %s (%s, TLS 1.3 PQ hybrid key exchange only)\n", ln.Addr().String(), modeDesc)
+	if ecPub, ok := leaf.PublicKey.(*ecdsa.PublicKey); ok && ecPub.Params().BitSize < 384 {
+		fmt.Fprintf(os.Stderr, "warning: %s uses %s; consider re-issuing with ECDSA P-384 via \"okcert issue\"\n", *certFile, ecPub.Curve.Params().Name)
+	}
 	printServeURLs(leaf, port)
 	fmt.Println("Press Ctrl-C to stop.")
 
@@ -141,8 +144,12 @@ func buildServeHandler(target, dir string, leaf *x509.Certificate) (http.Handler
 	// Built-in HTTPS verification page.
 	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		tlsVer := "unknown"
+		keyExchange := "unknown"
 		if r.TLS != nil {
 			tlsVer = tls.VersionName(r.TLS.Version)
+			if r.TLS.CurveID != 0 {
+				keyExchange = r.TLS.CurveID.String()
+			}
 		}
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		fmt.Fprintf(w, `<!doctype html>
@@ -155,12 +162,13 @@ func buildServeHandler(target, dir string, leaf *x509.Certificate) (http.Handler
 <p>Your browser accepted the certificate for <code>%s</code>.</p>
 <ul>
   <li><strong>TLS version:</strong> %s</li>
+  <li><strong>Key exchange:</strong> %s</li>
   <li><strong>Certificate CN:</strong> %s</li>
   <li><strong>Valid until:</strong> %s</li>
 </ul>
 </body>
 </html>
-`, html.EscapeString(r.Host), html.EscapeString(tlsVer), html.EscapeString(leaf.Subject.CommonName), html.EscapeString(leaf.NotAfter.Format(time.DateOnly)))
+`, html.EscapeString(r.Host), html.EscapeString(tlsVer), html.EscapeString(keyExchange), html.EscapeString(leaf.Subject.CommonName), html.EscapeString(leaf.NotAfter.Format(time.DateOnly)))
 	})
 	return h, "built-in HTTPS test page", nil
 }

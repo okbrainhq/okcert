@@ -7,10 +7,15 @@ Macs.
 
 - **Zero external dependencies.** Built strictly with the Go standard library
   and native macOS `security` / `scutil` tools.
-- **Browser-compliant out of the box.** ECDSA P-256 certificates, X.509 v3
-  Basic Constraints, `ServerAuth` EKU, DNS + IP SANs (including `.local`,
-  wildcards, IPv4, IPv6), clock-skew padding, and lifetime within Apple's
-  825-day TLS limit (default 397 days).
+- **Browser-compliant and post-quantum ready.** ECDSA P-384 certificates (aligned
+  with NSA PQC interim guidance and browser P-256 CA deprecation), X.509 v3 Basic
+  Constraints, `ServerAuth` EKU, DNS + IP SANs (including `.local`, wildcards,
+  IPv4, IPv6), clock-skew padding, and lifetime within Apple's 825-day TLS limit
+  (default 397 days).
+- **PQ hybrid TLS 1.3 only.** `okcert serve` and the menu bar HTTPS proxy strictly
+  require TLS 1.3 with RFC 10024 post-quantum hybrid key exchange
+  (`X25519MLKEM768`, `SecP384r1MLKEM1024`, `SecP256r1MLKEM768`), rejecting TLS 1.2
+  and classical-only handshakes.
 - **Built for two Macs.** Create the CA once on Mac 1, copy **only** `ca.crt`
   to Mac 2, and run `okcert trust ca.crt` on Mac 2. Never copy `ca.key`.
 - **Built-in HTTPS server / reverse proxy.** `okcert serve` lets you test HTTPS

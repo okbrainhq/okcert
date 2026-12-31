@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"crypto/ecdsa"
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
@@ -117,10 +118,7 @@ func (p *proxyManager) start(ca *cert.CA, stateDir, targetRaw string, listenPort
 	}
 
 	proxy := buildReverseProxy(targetURL)
-	tlsCfg := &tls.Config{
-		MinVersion:   tls.VersionTLS12,
-		Certificates: []tls.Certificate{tlsCert},
-	}
+	tlsCfg := cert.ServerTLSConfig(tlsCert)
 	srv := &http.Server{
 		Handler:           proxy,
 		TLSConfig:         tlsCfg,
@@ -261,6 +259,10 @@ func tryLoadMatchingServerCert(certPath, keyPath string, caCert *x509.Certificat
 		return tls.Certificate{}, nil, false
 	}
 	if err := cert.VerifyLeaf(leaf, caCert, "", now); err != nil {
+		return tls.Certificate{}, nil, false
+	}
+	// Rotate legacy 256-bit (or smaller) ECDSA server certs up to P-384.
+	if ecPub, ok := leaf.PublicKey.(*ecdsa.PublicKey); ok && ecPub.Params().BitSize < 384 {
 		return tls.Certificate{}, nil, false
 	}
 	for _, dns := range want.DNSNames {

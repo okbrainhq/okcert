@@ -1,6 +1,8 @@
 package cert
 
 import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/tls"
 	"crypto/x509"
 	"net"
@@ -88,6 +90,15 @@ func TestCAAndLeafRoundTripAndTLS(t *testing.T) {
 		t.Fatalf("loaded CA fingerprint mismatch")
 	}
 
+	// Verify CA uses ECDSA P-384 / SHA-384.
+	caPub, ok := loaded.Cert.PublicKey.(*ecdsa.PublicKey)
+	if !ok || caPub.Curve != elliptic.P384() {
+		t.Fatalf("CA key = %T, want ECDSA P-384", loaded.Cert.PublicKey)
+	}
+	if loaded.Cert.SignatureAlgorithm != x509.ECDSAWithSHA384 {
+		t.Fatalf("CA sig alg = %s, want ECDSA-SHA384", loaded.Cert.SignatureAlgorithm)
+	}
+
 	sans, err := ParseHosts([]string{"mac1.local", "*.dev.local", "127.0.0.1", "192.168.1.50", "::1"})
 	if err != nil {
 		t.Fatalf("ParseHosts: %v", err)
@@ -95,6 +106,15 @@ func TestCAAndLeafRoundTripAndTLS(t *testing.T) {
 	leaf, err := loaded.IssueServer(sans, MaxLeafDays, now)
 	if err != nil {
 		t.Fatalf("IssueServer: %v", err)
+	}
+
+	// Verify leaf uses ECDSA P-384 / SHA-384.
+	leafPub, ok := leaf.Cert.PublicKey.(*ecdsa.PublicKey)
+	if !ok || leafPub.Curve != elliptic.P384() {
+		t.Fatalf("leaf key = %T, want ECDSA P-384", leaf.Cert.PublicKey)
+	}
+	if leaf.Cert.SignatureAlgorithm != x509.ECDSAWithSHA384 {
+		t.Fatalf("leaf sig alg = %s, want ECDSA-SHA384", leaf.Cert.SignatureAlgorithm)
 	}
 
 	// Check browser compliance including strict 825-day limit.
@@ -127,10 +147,7 @@ func TestCAAndLeafRoundTripAndTLS(t *testing.T) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok"))
 	}))
-	srv.TLS = &tls.Config{
-		MinVersion:   tls.VersionTLS12,
-		Certificates: []tls.Certificate{tlsCert},
-	}
+	srv.TLS = ServerTLSConfig(tlsCert)
 	srv.StartTLS()
 	defer srv.Close()
 
@@ -148,6 +165,97 @@ func TestCAAndLeafRoundTripAndTLS(t *testing.T) {
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	if resp.TLS == nil || resp.TLS.Version != tls.VersionTLS13 || !IsPQHybridCurve(resp.TLS.CurveID) {
+		t.Fatalf("expected TLS 1.3 + PQ hybrid key exchange, got version=%v curve=%v", resp.TLS.Version, resp.TLS.CurveID)
+	}
+}
+
+func TestServerTLSConfigEnforcesPQHybridOnly(t *testing.T) {
+	now := time.Now()
+	ca, err := NewCA("PQ Test CA", 3650, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sans, err := ParseHosts([]string{"127.0.0.1", "localhost"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	leaf, err := ca.IssueServer(sans, DefaultLeafDays, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tlsCert, err := tls.X509KeyPair(leaf.CertPEM, leaf.KeyPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	srv.TLS = ServerTLSConfig(tlsCert)
+	srv.StartTLS()
+	defer srv.Close()
+
+	pool := x509.NewCertPool()
+	pool.AddCert(ca.Cert)
+
+	// Every RFC 10024 PQ hybrid key exchange must succeed over TLS 1.3.
+	for _, curve := range PQHybridCurves() {
+		client := &http.Client{
+			Transport: &http.Transport{
+				TLSClientConfig: &tls.Config{
+					RootCAs:          pool,
+					MinVersion:       tls.VersionTLS13,
+					CurvePreferences: []tls.CurveID{curve},
+				},
+			},
+		}
+		resp, err := client.Get(srv.URL)
+		if err != nil {
+			t.Fatalf("PQ hybrid curve %s failed: %v", curve, err)
+		}
+		resp.Body.Close()
+		if resp.TLS == nil || resp.TLS.Version != tls.VersionTLS13 || resp.TLS.CurveID != curve {
+			t.Fatalf("got version=%v curve=%v, want TLS 1.3 + %s", resp.TLS.Version, resp.TLS.CurveID, curve)
+		}
+	}
+
+	// Classical-only curves, TLS 1.2, and pure non-hybrid MLKEM1024 must be rejected.
+	rejected := []struct {
+		name string
+		cfg  *tls.Config
+	}{
+		{
+			name: "TLS 1.2",
+			cfg:  &tls.Config{RootCAs: pool, MaxVersion: tls.VersionTLS12},
+		},
+		{
+			name: "classical X25519/P-256/P-384/P-521",
+			cfg: &tls.Config{
+				RootCAs:          pool,
+				MinVersion:       tls.VersionTLS13,
+				CurvePreferences: []tls.CurveID{tls.X25519, tls.CurveP256, tls.CurveP384, tls.CurveP521},
+			},
+		},
+		{
+			name: "pure MLKEM1024 (non-hybrid)",
+			cfg: &tls.Config{
+				RootCAs:          pool,
+				MinVersion:       tls.VersionTLS13,
+				CurvePreferences: []tls.CurveID{tls.CurveID(514)}, // IANA MLKEM1024
+			},
+		},
+	}
+	for _, tc := range rejected {
+		client := &http.Client{
+			Transport: &http.Transport{TLSClientConfig: tc.cfg},
+		}
+		resp, err := client.Get(srv.URL)
+		if err == nil {
+			resp.Body.Close()
+			t.Errorf("%s unexpectedly succeeded (version=%v curve=%v)", tc.name, resp.TLS.Version, resp.TLS.CurveID)
+		}
 	}
 }
 

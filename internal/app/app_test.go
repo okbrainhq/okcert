@@ -2,12 +2,18 @@ package app
 
 import (
 	"bytes"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/base64"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"io"
+	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -308,6 +314,25 @@ func TestServerModeEndToEndFlow(t *testing.T) {
 	if resp.StatusCode != http.StatusOK || string(bodyBytes) != "hello from upstream" {
 		t.Fatalf("unexpected proxy response: %d %q", resp.StatusCode, string(bodyBytes))
 	}
+	if resp.TLS == nil || resp.TLS.Version != tls.VersionTLS13 || !cert.IsPQHybridCurve(resp.TLS.CurveID) {
+		t.Fatalf("expected TLS 1.3 + PQ hybrid key exchange, got version=%v curve=%v", resp.TLS.Version, resp.TLS.CurveID)
+	}
+
+	// Verify classical-only clients are rejected by the managed HTTPS proxy.
+	classicalClient := &http.Client{
+		Transport: &http.Transport{
+			TLSClientConfig: &tls.Config{
+				RootCAs:          roots,
+				MinVersion:       tls.VersionTLS13,
+				CurvePreferences: []tls.CurveID{tls.X25519, tls.CurveP256, tls.CurveP384},
+			},
+		},
+		Timeout: 5 * time.Second,
+	}
+	if badResp, err := classicalClient.Get("https://127.0.0.1:" + strings.Split(st.Server.ListenAddr, ":")[1] + "/hello"); err == nil {
+		_ = badResp.Body.Close()
+		t.Fatalf("expected classical-only client to be rejected, got curve=%v", badResp.TLS.CurveID)
+	}
 
 	// 6. Re-initialize CA while server is running -> new CA fingerprint + server restarts with new cert!
 	reinitRec := doReq(http.MethodPost, "/api/ca/init", map[string]any{"force": true}, true)
@@ -458,5 +483,63 @@ func TestClientModeImportTrustAndRemove(t *testing.T) {
 	// Verify removed cert file is deleted from disk.
 	if _, err := cert.ReadPublic(ca1Path, 1024); err == nil {
 		t.Fatalf("expected removed cert file to be deleted")
+	}
+}
+
+func TestEnsureServerCertRotatesLegacyP256ToP384(t *testing.T) {
+	now := time.Now()
+	ca, err := cert.NewCA("Rotation Test CA", 3650, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	serverDir := t.TempDir()
+	sans, err := cert.ParseHosts(cert.DetectLocalHosts())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Write a valid legacy ECDSA P-256 server cert signed by ca.
+	p256Key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(42),
+		Subject:               pkix.Name{CommonName: sans.Primary()},
+		NotBefore:             now.Add(-time.Minute),
+		NotAfter:              now.Add(200 * 24 * time.Hour),
+		KeyUsage:              x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		BasicConstraintsValid: true,
+		DNSNames:              sans.DNSNames,
+		IPAddresses:           sans.IPAddresses,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, ca.Cert, &p256Key.PublicKey, ca.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyDER, err := x509.MarshalPKCS8PrivateKey(p256Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cert.SaveLeaf(
+		filepath.Join(serverDir, serverCertFile),
+		filepath.Join(serverDir, serverKeyFile),
+		&cert.Leaf{
+			CertPEM: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}),
+			KeyPEM:  pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER}),
+		},
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	// ensureServerCert must reject the cached P-256 cert and rotate it to P-384.
+	_, leaf, err := ensureServerCert(ca, serverDir, now)
+	if err != nil {
+		t.Fatalf("ensureServerCert: %v", err)
+	}
+	ecPub, ok := leaf.PublicKey.(*ecdsa.PublicKey)
+	if !ok || ecPub.Curve != elliptic.P384() {
+		t.Fatalf("rotated server leaf key = %T, want ECDSA P-384", leaf.PublicKey)
 	}
 }

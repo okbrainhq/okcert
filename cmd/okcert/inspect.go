@@ -1,6 +1,7 @@
 package main
 
 import (
+	"crypto/ecdsa"
 	"crypto/x509"
 	"errors"
 	"flag"
@@ -53,7 +54,11 @@ func runInspect(args []string) error {
 	fmt.Printf("  %-14s %s\n", "Subject", c.Subject.String())
 	fmt.Printf("  %-14s %s\n", "Issuer", c.Issuer.String())
 	fmt.Printf("  %-14s %s\n", "Serial", cert.SerialHex(c))
-	fmt.Printf("  %-14s %s\n", "Algorithm", fmt.Sprintf("%s (%s)", c.PublicKeyAlgorithm, c.SignatureAlgorithm))
+	alg := c.PublicKeyAlgorithm.String()
+	if ecPub, ok := c.PublicKey.(*ecdsa.PublicKey); ok {
+		alg = fmt.Sprintf("ECDSA %s", ecPub.Curve.Params().Name)
+	}
+	fmt.Printf("  %-14s %s\n", "Algorithm", fmt.Sprintf("%s (%s)", alg, c.SignatureAlgorithm))
 	fmt.Printf("  %-14s %s\n", "Not Before", c.NotBefore.Format(time.RFC3339))
 	fmt.Printf("  %-14s %s (%s)\n", "Not After", c.NotAfter.Format(time.RFC3339), status)
 	if len(c.DNSNames) > 0 {
