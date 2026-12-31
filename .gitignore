@@ -1,0 +1,20 @@
+# Certificate Authority and private keys (keep private!)
+.ca/
+certs/
+*.key
+*.crt
+*.pem
+
+# Test artifacts
+tmp/
+temp/
+*.tmp
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Output of scripts/build-go.sh and macos/scripts/build.sh
+/dist/
+/macos/.build/
+/macos/dist/

@@ -1,0 +1,204 @@
+<!doctype html>
+<html lang="en" class="ok-theme">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="okcert-token" content="__OKCERT_TOKEN__">
+  <title>OkCert</title>
+  <link rel="icon" href="icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="ok-theme.css">
+  <link rel="stylesheet" href="app.css">
+  <script type="module" src="app.js"></script>
+</head>
+<body>
+  <header class="top">
+    <div class="brand">
+      <img src="icon.svg" alt="">
+      <strong>OkCert</strong>
+      <span class="muted small" id="version"></span>
+      <span class="badge attention" id="dev-badge" hidden>DEV</span>
+    </div>
+    <div class="mode-switch" role="group" aria-label="Mode">
+      <button type="button" id="mode-server" aria-pressed="true">Server</button>
+      <button type="button" id="mode-client" aria-pressed="false">Client</button>
+    </div>
+  </header>
+
+  <main>
+    <noscript><p class="notice error">This page requires JavaScript.</p></noscript>
+    <p class="notice attention" id="offline-banner" role="status" hidden>Lost connection to OkCert. Reconnecting automatically…</p>
+    <p class="notice good" id="flash-good" role="status" hidden></p>
+
+    <!-- ==================== SERVER MODE ==================== -->
+    <div class="view-panel" id="server-view">
+      <!-- Step 1: CA Init + Local Trust + Download .crt -->
+      <section class="card step-card" id="ca-card" data-done="false">
+        <div class="card-head">
+          <div class="step-head">
+            <span class="step-num" id="ca-step-num">1</span>
+            <div>
+              <h2>Initialize Local CA</h2>
+              <p>Create a local Root CA on this Mac and trust it in macOS Keychain.</p>
+            </div>
+            <span class="badge" id="ca-badge">Not Initialized</span>
+          </div>
+        </div>
+
+        <div class="inset fields">
+          <!-- State A: Not initialized -->
+          <div id="ca-uninit" class="fields">
+            <p class="hint">Click below to generate a browser-accepted ECDSA Root CA and trust it locally. macOS will ask for Touch ID or your password.</p>
+            <div class="actions">
+              <button type="button" class="primary" id="btn-ca-init">Initialize CA &amp; Trust Locally</button>
+            </div>
+          </div>
+
+          <!-- State B: Initialized (trusted or needs trust) -->
+          <div id="ca-ready" class="fields" hidden>
+            <p class="notice attention" id="ca-untrusted-notice" hidden>
+              CA certificate exists on disk, but is not currently trusted in macOS Keychain.
+            </p>
+            <dl class="facts">
+              <dt>Common Name</dt><dd id="ca-cn"></dd>
+              <dt>Valid Until</dt><dd id="ca-expiry"></dd>
+              <dt>SHA-256</dt><dd id="ca-fp" class="mono-break"></dd>
+            </dl>
+            <div class="actions">
+              <button type="button" class="primary" id="btn-ca-trust" hidden>Trust Locally</button>
+              <a class="button primary" id="btn-ca-download" href="/api/ca/download" download>Download CA (.crt)</a>
+              <button type="button" id="btn-ca-reinit">Re-initialize CA</button>
+            </div>
+            <p class="hint">Copy the downloaded <code>.crt</code> file to your other Mac and drag it into <strong>Client</strong> mode to trust HTTPS from this Mac.</p>
+          </div>
+
+          <p class="error-text" id="ca-error" role="alert"></p>
+        </div>
+      </section>
+
+      <!-- Step 2: HTTPS Server -->
+      <section class="card step-card" id="proxy-card" data-done="false">
+        <div class="card-head">
+          <div class="step-head">
+            <span class="step-num" id="server-step-num">2</span>
+            <div>
+              <h2>HTTPS Server</h2>
+              <p>Expose a local or LAN web server over browser-trusted HTTPS from this Mac.</p>
+            </div>
+            <span class="badge" id="server-badge">Stopped</span>
+          </div>
+        </div>
+
+        <div class="inset fields">
+          <div class="reach-box" id="reach-box" hidden>
+            <span class="reach-label">Reachable HTTPS URL</span>
+            <div class="reach-primary">
+              <a class="reach-url" id="reach-primary-link" href="#" target="_blank" rel="noopener"></a>
+              <div class="actions">
+                <a class="button compact-btn" id="reach-open-btn" href="#" target="_blank" rel="noopener">Open</a>
+                <button type="button" class="compact-btn" id="reach-copy-btn">Copy URL</button>
+              </div>
+            </div>
+            <div class="reach-route" id="reach-route"></div>
+            <div class="reach-alt" id="reach-alt" hidden></div>
+          </div>
+
+          <form id="server-form" class="fields" novalidate>
+            <div class="server-grid">
+              <label>Target (hostname:port)
+                <input id="input-target" name="target" placeholder="prodbox.local:3000" autocomplete="off" autocapitalize="off" spellcheck="false">
+                <span class="hint">Example: <code>prodbox.local:3000</code> or <code>127.0.0.1:3000</code></span>
+              </label>
+              <label>HTTPS Port
+                <input id="input-port" name="listenPort" type="number" min="1" max="65535" value="443" inputmode="numeric">
+                <span class="hint">443 = clean URL</span>
+              </label>
+            </div>
+
+            <div class="actions">
+              <button type="submit" class="primary" id="btn-server-start">Start HTTPS Server</button>
+              <button type="button" id="btn-server-restart" hidden>Apply &amp; Restart</button>
+              <button type="button" class="destructive" id="btn-server-stop" hidden>Stop Server</button>
+              <span class="hint" id="server-prereq-hint" hidden>Complete Step 1 first to start the HTTPS server.</span>
+            </div>
+            <p class="error-text" id="server-error" role="alert"></p>
+          </form>
+        </div>
+
+        <div class="card-foot">
+          <div class="autostart-meta">
+            <strong>Auto-start</strong>
+            <span class="hint" id="autostart-hint">Launch OkCert at macOS login and start the HTTPS server automatically.</span>
+          </div>
+          <button type="button" class="toggle-btn" id="btn-autostart" aria-pressed="false">Auto-start: OFF</button>
+        </div>
+      </section>
+    </div>
+
+    <!-- ==================== CLIENT MODE ==================== -->
+    <div class="view-panel" id="client-view" hidden>
+      <section class="card">
+        <div class="card-head">
+          <h2>Trust a Server CA Certificate</h2>
+          <p>Drag and drop a <code>.crt</code> file exported from a Server Mac to trust its HTTPS certificates in all browsers.</p>
+        </div>
+        <div class="inset fields">
+          <div class="drop-zone" id="client-drop">
+            <input type="file" id="client-file-input" accept=".crt,.pem,.cer" multiple>
+            <span class="drop-title" id="drop-title">Drop .crt file here, or click to browse</span>
+            <span class="drop-sub">macOS will ask for Touch ID or your password to install into System Keychain.</span>
+          </div>
+          <p class="error-text" id="client-error" role="alert"></p>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="card-head">
+          <div class="step-head">
+            <div>
+              <h2>Trusted CA Certificates</h2>
+              <p>CA certificates added on this Mac. You can add more or remove them anytime.</p>
+            </div>
+            <span class="badge" id="client-count-badge">0 certificates</span>
+          </div>
+        </div>
+        <div class="inset fields">
+          <p class="muted small" id="client-empty">No CA certificates imported yet. Drag a <code>.crt</code> file above to trust a Server Mac.</p>
+          <div class="cert-list" id="client-cert-list"></div>
+        </div>
+      </section>
+    </div>
+
+    <!-- Activity log -->
+    <details class="card disclosure" id="log-details">
+      <summary>Activity Log</summary>
+      <pre id="log" role="log" aria-live="off"></pre>
+    </details>
+  </main>
+
+  <dialog id="reinit-dialog">
+    <form method="dialog">
+      <div class="dialog-body">
+        <h2>Re-initialize Local CA?</h2>
+        <p>This replaces your current local CA with a brand-new CA and trusts it locally. Any other Macs that previously trusted the old <code>.crt</code> will need to download and import the new one.</p>
+      </div>
+      <div class="dialog-footer">
+        <button value="cancel" class="quiet">Cancel</button>
+        <button value="confirm" class="destructive">Re-initialize CA</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="remove-cert-dialog">
+    <form method="dialog">
+      <div class="dialog-body">
+        <h2>Remove Trusted CA Certificate?</h2>
+        <p id="remove-cert-text"></p>
+      </div>
+      <div class="dialog-footer">
+        <button value="cancel" class="quiet">Cancel</button>
+        <button value="confirm" class="destructive">Remove &amp; Untrust</button>
+      </div>
+    </form>
+  </dialog>
+</body>
+</html>
