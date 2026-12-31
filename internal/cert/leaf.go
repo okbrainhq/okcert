@@ -34,7 +34,7 @@ func (ca *CA) IssueServer(sans SANs, days int, now time.Time) (*Leaf, error) {
 		return nil, fmt.Errorf("CA certificate expired on %s", ca.Cert.NotAfter.Format(time.RFC3339))
 	}
 
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	key, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
 	if err != nil {
 		return nil, fmt.Errorf("generate server key: %w", err)
 	}

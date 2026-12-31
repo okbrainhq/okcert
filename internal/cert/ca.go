@@ -46,7 +46,7 @@ type CA struct {
 	KeyPEM  []byte
 }
 
-// NewCA generates a fresh ECDSA P-256 Root CA certificate accepted by macOS,
+// NewCA generates a fresh ECDSA P-384 Root CA certificate accepted by macOS,
 // Safari, Chrome, Edge, Firefox, and standard TLS stacks.
 func NewCA(commonName string, days int, now time.Time) (*CA, error) {
 	name := strings.TrimSpace(commonName)
@@ -56,7 +56,7 @@ func NewCA(commonName string, days int, now time.Time) (*CA, error) {
 	if days < 1 || days > 36500 {
 		return nil, fmt.Errorf("CA lifetime must be between 1 and 36500 days, got %d", days)
 	}
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	key, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
 	if err != nil {
 		return nil, fmt.Errorf("generate CA key: %w", err)
 	}

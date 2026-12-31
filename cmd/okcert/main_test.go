@@ -105,13 +105,13 @@ func TestServeHandlerModes(t *testing.T) {
 		},
 	}
 
-	// 1. Built-in test page over HTTPS.
+	// 1. Built-in test page over HTTPS (TLS 1.3 + PQ hybrid key exchange only).
 	h, _, err := buildServeHandler("", "", leaf)
 	if err != nil {
 		t.Fatal(err)
 	}
 	srv := httptest.NewUnstartedServer(h)
-	srv.TLS = &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{tlsCert}}
+	srv.TLS = cert.ServerTLSConfig(tlsCert)
 	srv.StartTLS()
 	defer srv.Close()
 
@@ -123,6 +123,12 @@ func TestServeHandlerModes(t *testing.T) {
 	resp.Body.Close()
 	if !strings.Contains(string(body), "okcert HTTPS is working") {
 		t.Fatalf("unexpected test page body: %q", string(body))
+	}
+	if resp.TLS == nil || resp.TLS.Version != tls.VersionTLS13 || !cert.IsPQHybridCurve(resp.TLS.CurveID) {
+		t.Fatalf("expected TLS 1.3 + PQ hybrid curve, got version=%v curve=%v", resp.TLS.Version, resp.TLS.CurveID)
+	}
+	if !strings.Contains(string(body), resp.TLS.CurveID.String()) {
+		t.Fatalf("expected test page to display negotiated key exchange %q", resp.TLS.CurveID.String())
 	}
 
 	// 2. Reverse proxy mode forwarding to a local HTTP backend.
@@ -136,7 +142,7 @@ func TestServeHandlerModes(t *testing.T) {
 		t.Fatal(err)
 	}
 	proxySrv := httptest.NewUnstartedServer(proxyH)
-	proxySrv.TLS = &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{tlsCert}}
+	proxySrv.TLS = cert.ServerTLSConfig(tlsCert)
 	proxySrv.StartTLS()
 	defer proxySrv.Close()
 
