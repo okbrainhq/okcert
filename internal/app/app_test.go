@@ -1,0 +1,393 @@
+package app
+
+import (
+	"bytes"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/okbrainhq/okcert/internal/cert"
+	"github.com/okbrainhq/okcert/web"
+)
+
+// fakeTrustRunner simulates macOS Keychain trust state purely in memory.
+type fakeTrustRunner struct {
+	mu       sync.Mutex
+	trusted  map[string]bool
+	failNext error
+}
+
+func newFakeTrustRunner() *fakeTrustRunner {
+	return &fakeTrustRunner{trusted: map[string]bool{}}
+}
+
+func (f *fakeTrustRunner) RunInteractive(name string, args ...string) error {
+	return nil
+}
+
+func (f *fakeTrustRunner) RunCapture(name string, args ...string) ([]byte, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.failNext != nil {
+		err := f.failNext
+		f.failNext = nil
+		return []byte("execution error: User canceled. (-128)"), err
+	}
+	// Simulated security verify-cert -c <path> -l -L
+	if name == "security" && len(args) >= 3 && args[0] == "verify-cert" && args[1] == "-c" {
+		if f.trusted[args[2]] {
+			return []byte("...certificate verification successful."), nil
+		}
+		return []byte("CSSMERR_TP_NOT_TRUSTED"), errors.New("not trusted")
+	}
+	// Simulated osascript install / remove
+	if name == "/usr/bin/osascript" && len(args) >= 4 {
+		script := args[1]
+		if strings.Contains(script, "add-trusted-cert") {
+			certPath := args[len(args)-1]
+			f.trusted[certPath] = true
+			return nil, nil
+		}
+		if strings.Contains(script, "delete-certificate") {
+			certPath := args[len(args)-2]
+			delete(f.trusted, certPath)
+			return nil, nil
+		}
+	}
+	// Direct /usr/bin/security (e.g., if running as root)
+	if name == "/usr/bin/security" && len(args) >= 2 {
+		switch args[0] {
+		case "add-trusted-cert":
+			f.trusted[args[len(args)-1]] = true
+		case "remove-trusted-cert":
+			delete(f.trusted, args[len(args)-1])
+		}
+	}
+	return nil, nil
+}
+
+type fakeAutostart struct {
+	mu      sync.Mutex
+	enabled bool
+	args    []string
+}
+
+func (f *fakeAutostart) Supported() bool   { return true }
+func (f *fakeAutostart) PlistPath() string { return "/tmp/fake.plist" }
+func (f *fakeAutostart) IsEnabled() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.enabled
+}
+func (f *fakeAutostart) SetEnabled(enabled bool, programArgs []string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.enabled = enabled
+	f.args = append([]string(nil), programArgs...)
+	return nil
+}
+
+func TestNormalizeTarget(t *testing.T) {
+	tests := []struct {
+		in      string
+		want    string
+		wantURL string
+		wantErr bool
+	}{
+		{"prodbox.local:3000", "prodbox.local:3000", "http://prodbox.local:3000", false},
+		{"127.0.0.1:8080", "127.0.0.1:8080", "http://127.0.0.1:8080", false},
+		{"http://localhost:3000", "http://localhost:3000", "http://localhost:3000", false},
+		{"https://upstream.local:8443", "https://upstream.local:8443", "https://upstream.local:8443", false},
+		{"", "", "", true},
+		{"prodbox.local", "", "", true},
+		{"prodbox.local:99999", "", "", true},
+		{"ftp://host:21", "", "", true},
+	}
+	for _, tc := range tests {
+		disp, u, err := NormalizeTarget(tc.in)
+		if tc.wantErr {
+			if err == nil {
+				t.Errorf("NormalizeTarget(%q) succeeded (%q), want error", tc.in, disp)
+			}
+			continue
+		}
+		if err != nil {
+			t.Errorf("NormalizeTarget(%q) error = %v", tc.in, err)
+			continue
+		}
+		if disp != tc.want || u.String() != tc.wantURL {
+			t.Errorf("NormalizeTarget(%q) = (%q, %q), want (%q, %q)", tc.in, disp, u.String(), tc.want, tc.wantURL)
+		}
+	}
+}
+
+func TestServerModeEndToEndFlow(t *testing.T) {
+	// Start a mock upstream HTTP web server (simulating e.g. prodbox.local:3000).
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Forwarded-Proto") != "https" {
+			t.Errorf("missing X-Forwarded-Proto=https header, got %q", r.Header.Get("X-Forwarded-Proto"))
+		}
+		w.Header().Set("X-Backend", "ok")
+		_, _ = w.Write([]byte("hello from upstream"))
+	}))
+	defer upstream.Close()
+	upstreamHostPort := strings.TrimPrefix(upstream.URL, "http://")
+
+	dir := t.TempDir()
+	tr := newFakeTrustRunner()
+	auto := &fakeAutostart{}
+
+	a, err := New(Options{
+		Dir:         dir,
+		Port:        4791,
+		Version:     "test",
+		Assets:      web.Files,
+		LaunchExec:  "/Applications/OkCert.app/Contents/MacOS/OkCert",
+		TrustRunner: tr,
+		Autostart:   auto,
+		ProxyBind:   "127.0.0.1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+
+	srv := newServer(a, 4791)
+
+	doReq := func(method, path string, body any, withToken bool) *httptest.ResponseRecorder {
+		var rdr io.Reader
+		if body != nil {
+			b, _ := json.Marshal(body)
+			rdr = bytes.NewReader(b)
+		}
+		req := httptest.NewRequest(method, path, rdr)
+		req.Host = "127.0.0.1:4791"
+		if method == http.MethodPost {
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Origin", "http://127.0.0.1:4791")
+			if withToken {
+				req.Header.Set(tokenHeader, srv.token)
+			}
+		}
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1. Check security: CSRF token required for POST, bad Host rejected.
+	if rec := doReq(http.MethodPost, "/api/ca/init", map[string]any{}, false); rec.Code != http.StatusForbidden {
+		t.Fatalf("POST without token status = %d, want 403", rec.Code)
+	}
+	badHostReq := httptest.NewRequest(http.MethodGet, "/api/state", nil)
+	badHostReq.Host = "evil.example:4791"
+	badRec := httptest.NewRecorder()
+	srv.ServeHTTP(badRec, badHostReq)
+	if badRec.Code != http.StatusForbidden {
+		t.Fatalf("GET with foreign Host status = %d, want 403", badRec.Code)
+	}
+
+	// 2. Check index.html injects the CSRF token.
+	idxRec := doReq(http.MethodGet, "/", nil, false)
+	if idxRec.Code != http.StatusOK || !strings.Contains(idxRec.Body.String(), srv.token) {
+		t.Fatalf("GET / status=%d, expected injected CSRF token", idxRec.Code)
+	}
+
+	// 3. Step 1: Initialize CA & local trust.
+	initRec := doReq(http.MethodPost, "/api/ca/init", map[string]any{"force": false}, true)
+	if initRec.Code != http.StatusOK {
+		t.Fatalf("POST /api/ca/init failed: %d %s", initRec.Code, initRec.Body.String())
+	}
+	var st StateSnapshot
+	if err := json.Unmarshal(initRec.Body.Bytes(), &st); err != nil {
+		t.Fatal(err)
+	}
+	if !st.CA.Initialized || !st.CA.Trusted || !st.CA.Done {
+		t.Fatalf("expected CA initialized+trusted+done, got %+v", st.CA)
+	}
+	oldFP := st.CA.Fingerprint
+
+	// 4. Download public CA .crt (must NOT contain private key).
+	dlRec := doReq(http.MethodGet, "/api/ca/download", nil, false)
+	if dlRec.Code != http.StatusOK {
+		t.Fatalf("GET /api/ca/download status=%d body=%s", dlRec.Code, dlRec.Body.String())
+	}
+	caPEM := dlRec.Body.Bytes()
+	if strings.Contains(string(caPEM), "PRIVATE KEY") {
+		t.Fatalf("downloaded .crt leaked private key!")
+	}
+	if !strings.Contains(dlRec.Header().Get("Content-Disposition"), ".crt") {
+		t.Fatalf("missing .crt Content-Disposition: %q", dlRec.Header().Get("Content-Disposition"))
+	}
+
+	// 5. Step 2: Start HTTPS reverse proxy on an ephemeral free port pointing to upstream.
+	freeLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	freePort := freeLn.Addr().(*net.TCPAddr).Port
+	_ = freeLn.Close()
+
+	startRec := doReq(http.MethodPost, "/api/server/start", map[string]any{
+		"target":     upstreamHostPort,
+		"listenPort": freePort,
+	}, true)
+	if startRec.Code != http.StatusOK {
+		t.Fatalf("POST /api/server/start failed: %d %s", startRec.Code, startRec.Body.String())
+	}
+	if err := json.Unmarshal(startRec.Body.Bytes(), &st); err != nil {
+		t.Fatal(err)
+	}
+	if !st.Server.Running || st.Server.PrimaryURL == "" {
+		t.Fatalf("expected running server with PrimaryURL, got %+v", st.Server)
+	}
+
+	// Perform a real TLS handshake against the managed HTTPS proxy using ONLY the downloaded CA .crt!
+	roots := x509.NewCertPool()
+	if !roots.AppendCertsFromPEM(caPEM) {
+		t.Fatalf("failed to parse downloaded CA PEM")
+	}
+	client := &http.Client{
+		Transport: &http.Transport{
+			TLSClientConfig: &tls.Config{RootCAs: roots},
+		},
+		Timeout: 5 * time.Second,
+	}
+	resp, err := client.Get("https://127.0.0.1:" + strings.Split(st.Server.ListenAddr, ":")[1] + "/hello")
+	if err != nil {
+		t.Fatalf("HTTPS request through proxy failed: %v", err)
+	}
+	bodyBytes, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || string(bodyBytes) != "hello from upstream" {
+		t.Fatalf("unexpected proxy response: %d %q", resp.StatusCode, string(bodyBytes))
+	}
+
+	// 6. Re-initialize CA while server is running -> new CA fingerprint + server restarts with new cert!
+	reinitRec := doReq(http.MethodPost, "/api/ca/init", map[string]any{"force": true}, true)
+	if reinitRec.Code != http.StatusOK {
+		t.Fatalf("re-init failed: %d %s", reinitRec.Code, reinitRec.Body.String())
+	}
+	if err := json.Unmarshal(reinitRec.Body.Bytes(), &st); err != nil {
+		t.Fatal(err)
+	}
+	if st.CA.Fingerprint == oldFP {
+		t.Fatalf("re-init did not produce a new CA")
+	}
+	if !st.Server.Running {
+		t.Fatalf("expected HTTPS server to stay running after CA re-init")
+	}
+
+	// 7. Toggle Auto-start ON and OFF.
+	autoRec := doReq(http.MethodPost, "/api/autostart", map[string]any{"enabled": true}, true)
+	if autoRec.Code != http.StatusOK {
+		t.Fatalf("autostart ON failed: %d %s", autoRec.Code, autoRec.Body.String())
+	}
+	if !auto.IsEnabled() || len(auto.args) < 2 || auto.args[1] != "--no-open" {
+		t.Fatalf("autostart manager state = enabled:%v args:%v", auto.IsEnabled(), auto.args)
+	}
+
+	// 8. Stop server.
+	stopRec := doReq(http.MethodPost, "/api/server/stop", map[string]any{}, true)
+	if stopRec.Code != http.StatusOK {
+		t.Fatalf("stop failed: %d %s", stopRec.Code, stopRec.Body.String())
+	}
+	if err := json.Unmarshal(stopRec.Body.Bytes(), &st); err != nil {
+		t.Fatal(err)
+	}
+	if st.Server.Running {
+		t.Fatalf("expected server stopped")
+	}
+}
+
+func TestClientModeImportTrustAndRemove(t *testing.T) {
+	dir := t.TempDir()
+	tr := newFakeTrustRunner()
+	a, err := New(Options{
+		Dir:         dir,
+		Port:        4791,
+		Version:     "test",
+		Assets:      web.Files,
+		TrustRunner: tr,
+		Autostart:   &fakeAutostart{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+
+	// Switch to client mode.
+	if err := a.SetMode(ModeClient); err != nil {
+		t.Fatal(err)
+	}
+	if a.State().Mode != ModeClient {
+		t.Fatalf("mode = %q, want client", a.State().Mode)
+	}
+
+	// Create two fake Server Mac CAs (one PEM, one DER) and a leaf cert (should be rejected).
+	ca1, err := cert.NewCA("Mac 1 CA", 3650, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ca2, err := cert.NewCA("Mac 2 CA", 3650, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	sans, _ := cert.ParseHosts([]string{"mac1.local"})
+	leaf, err := ca1.IssueServer(sans, 397, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Reject private key and leaf cert uploads.
+	if err := a.AddClientCert("ca.key", string(ca1.KeyPEM), ""); err == nil {
+		t.Fatalf("expected private key upload to be rejected")
+	}
+	if err := a.AddClientCert("leaf.crt", string(leaf.CertPEM), ""); err == nil {
+		t.Fatalf("expected leaf cert upload to be rejected")
+	}
+
+	// Import CA 1 (PEM via base64, like browser FileReader).
+	if err := a.AddClientCert("okcert-mac1-ca.crt", "", base64.StdEncoding.EncodeToString(ca1.CertPEM)); err != nil {
+		t.Fatalf("AddClientCert(ca1): %v", err)
+	}
+	// Import CA 2 (raw DER via base64).
+	if err := a.AddClientCert("okcert-mac2-ca.cer", "", base64.StdEncoding.EncodeToString(ca2.Cert.Raw)); err != nil {
+		t.Fatalf("AddClientCert(ca2 DER): %v", err)
+	}
+
+	st := a.State()
+	if len(st.ClientCerts) != 2 {
+		t.Fatalf("expected 2 client certs, got %d", len(st.ClientCerts))
+	}
+	for _, c := range st.ClientCerts {
+		if !c.Trusted {
+			t.Fatalf("expected %s to be trusted", c.CommonName)
+		}
+	}
+
+	// Remove CA 1 and verify CA 2 stays trusted.
+	id1 := cert.FingerprintSHA256(ca1.Cert)
+	if err := a.RemoveClientCert(id1); err != nil {
+		t.Fatalf("RemoveClientCert: %v", err)
+	}
+	st = a.State()
+	if len(st.ClientCerts) != 1 || st.ClientCerts[0].CommonName != "Mac 2 CA" {
+		t.Fatalf("unexpected client certs after removal: %+v", st.ClientCerts)
+	}
+
+	// Verify removed cert file is deleted from disk.
+	if _, err := cert.ReadPublic(filepath.Join(dir, clientCADirName, id1+".crt"), 1024); err == nil {
+		t.Fatalf("expected removed cert file to be deleted")
+	}
+}
